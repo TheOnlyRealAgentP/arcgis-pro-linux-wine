@@ -1,0 +1,13 @@
+# Allow only our own source. Never commit Esri files, the Wine prefix,
+# sign-in data, projects or logs.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/docs/
+!/shell/
+!/repaint/
+!/present/
+!/tools/
+target/
+__pycache__/

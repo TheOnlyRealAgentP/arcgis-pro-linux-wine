@@ -1,0 +1,17 @@
+[package]
+name = "arcgis-present"
+version = "0.2.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Vulkan layer: vkQueuePresentKHR returns once the frame is in the X11 window"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+x11rb = { version = "0.13", features = ["damage"] }
+
+[profile.release]
+panic = "abort"
+lto = true
+strip = true

@@ -1,0 +1,298 @@
+//! Vulkan layer that makes `vkQueuePresentKHR` return only after the frame has
+//! been drawn into its X11 window.
+//!
+//! For windows with child windows, Wine presents into a hidden window and then
+//! copies that window to the visible one. It copies straight after
+//! `vkQueuePresentKHR`, but drivers present asynchronously, so the copy usually
+//! holds the previous frame. Programs that draw once and stop, like ArcGIS Pro,
+//! are left showing out-of-date content.
+//!
+//! The X server reports damage on the hidden window at the moment it draws the
+//! new frame there, so this layer waits for that. Waiting for the present to
+//! "complete" (VK_KHR_present_wait) also works, but Xwayland only reports that
+//! on a 17 ms timer for hidden windows, which limits programs to under 60 fps.
+#![allow(non_snake_case)]
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_short, c_ulong, c_void, CStr};
+use std::mem::transmute;
+use std::os::fd::{AsRawFd, RawFd};
+use std::ptr::null;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use x11rb::connection::Connection;
+use x11rb::protocol::damage::{ConnectionExt, ReportLevel};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+
+type Ptr = *const c_void;
+type Handle = u64;
+type VkResult = i32;
+type VoidFn = unsafe extern "system" fn();
+type Gipa = unsafe extern "system" fn(Ptr, *const c_char) -> Option<VoidFn>;
+type CreateFn = unsafe extern "system" fn(*const c_void, Ptr, *mut Ptr) -> VkResult;
+type CreateDeviceFn = unsafe extern "system" fn(Ptr, *const Node, Ptr, *mut Ptr) -> VkResult;
+type DestroyFn = unsafe extern "system" fn(Ptr, Ptr);
+type CreateSurfaceFn = unsafe extern "system" fn(Ptr, *const SurfaceInfo, Ptr, *mut Handle) -> VkResult;
+type CreateSwapFn = unsafe extern "system" fn(Ptr, *const SwapInfoHead, Ptr, *mut Handle) -> VkResult;
+type DestroyHandleFn = unsafe extern "system" fn(Ptr, Handle, Ptr);
+type PresentFn = unsafe extern "system" fn(Ptr, *const PresentInfo) -> VkResult;
+
+const LOADER_INSTANCE: i32 = 47;
+const LOADER_DEVICE: i32 = 48;
+const INITIALIZATION_FAILED: VkResult = -3;
+/// A hidden or closing window may never be drawn, so waits must give up. After
+/// one gives up, the next ones are short until frames arrive again.
+const PATIENT: Duration = Duration::from_millis(100);
+const IMPATIENT: Duration = Duration::from_millis(4);
+
+#[repr(C)]
+struct Node { sType: i32, pNext: *const Node }
+/// VkLayerInstanceCreateInfo / VkLayerDeviceCreateInfo.
+#[repr(C)]
+struct LayerInfo { sType: i32, pNext: *const Node, function: i32, link: *mut Link }
+/// VkLayerInstanceLink / VkLayerDeviceLink (they differ only in the last type).
+#[repr(C)]
+struct Link { pNext: *mut Link, gipa: Gipa, second: Option<Gipa> }
+/// VkNegotiateLayerInterface.
+#[repr(C)]
+pub struct Negotiate { sType: i32, pNext: Ptr, version: u32, gipa: Option<Gipa>, gdpa: Option<Gipa>, gpdpa: Option<Gipa> }
+/// VkXlibSurfaceCreateInfoKHR; the XCB one differs only in the window's width.
+#[repr(C)]
+struct SurfaceInfo { sType: i32, pNext: Ptr, flags: u32, connection: Ptr, window: u32 }
+/// The start of VkSwapchainCreateInfoKHR.
+#[repr(C)]
+struct SwapInfoHead { sType: i32, pNext: Ptr, flags: u32, surface: Handle }
+#[repr(C)]
+struct PresentInfo {
+    sType: i32, pNext: Ptr, waitCount: u32, waits: Ptr, swapCount: u32, swaps: *const Handle,
+    images: *const u32, results: *mut VkResult,
+}
+
+struct Instance { handle: usize, gipa: Gipa, destroy: Option<DestroyFn>, destroy_surface: Option<DestroyHandleFn> }
+struct Device {
+    gdpa: Gipa, destroy: Option<DestroyFn>, create_swap: Option<CreateSwapFn>,
+    destroy_swap: Option<DestroyHandleFn>, present: Option<PresentFn>,
+}
+
+type Table<K, V> = RwLock<Option<HashMap<K, Arc<V>>>>;
+static INSTANCES: Table<usize, Instance> = RwLock::new(None);
+static DEVICES: Table<usize, Device> = RwLock::new(None);
+/// The X11 window of each surface.
+static SURFACES: Table<Handle, u32> = RwLock::new(None);
+static SWAPCHAINS: Table<Handle, Watch> = RwLock::new(None);
+
+/// ARCGIS_PRESENT_LOG=1 prints every frame; =nowait prints without waiting, to
+/// measure what the wait costs.
+static LOG: LazyLock<Option<(Instant, bool)>> = LazyLock::new(|| {
+    std::env::var("ARCGIS_PRESENT_LOG").ok().map(|v| (Instant::now(), v != "nowait"))
+});
+
+#[repr(C)]
+struct PollFd { fd: RawFd, events: c_short, revents: c_short }
+extern "C" { fn poll(fds: *mut PollFd, n: c_ulong, timeout: c_int) -> c_int; }
+
+/// Reports when the X server draws into one window.
+struct Watch { x: Mutex<RustConnection>, window: u32, stalled: AtomicBool }
+impl Watch {
+    fn new(window: u32) -> Result<Watch, Box<dyn std::error::Error>> {
+        let (x, _) = x11rb::connect(None)?;
+        x.damage_query_version(1, 1)?.reply()?;
+        let id = x.generate_id()?;
+        x.damage_create(id, window, ReportLevel::RAW_RECTANGLES)?.check()?;
+        Ok(Watch { x: Mutex::new(x), window, stalled: AtomicBool::new(false) })
+    }
+    /// Reads all pending events; true if the window was drawn into.
+    fn drawn(&self, x: &RustConnection) -> bool {
+        let mut drawn = false;
+        while let Ok(Some(e)) = x.poll_for_event() {
+            drawn |= matches!(e, Event::DamageNotify(d) if d.drawable == self.window);
+        }
+        drawn
+    }
+    fn clear(&self) { self.drawn(&self.x.lock().unwrap()); }
+    fn wait(&self) -> bool {
+        let x = self.x.lock().unwrap();
+        let end = Instant::now() + if self.stalled.load(Relaxed) { IMPATIENT } else { PATIENT };
+        loop {
+            if self.drawn(&x) { self.stalled.store(false, Relaxed); return true; }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() { self.stalled.store(true, Relaxed); return false; }
+            let mut p = PollFd { fd: x.stream().as_raw_fd(), events: 1, revents: 0 };
+            unsafe { poll(&mut p, 1, left.as_millis() as c_int + 1); }
+            // Error or hang-up: the X connection is gone.
+            if p.revents & !1 != 0 { return false; }
+        }
+    }
+}
+
+/// Dispatchable handles start with a table pointer shared by all their children.
+unsafe fn key(h: Ptr) -> usize { *(h as *const usize) }
+fn find<K: std::hash::Hash + Eq, T>(map: &Table<K, T>, k: K) -> Option<Arc<T>> { map.read().unwrap().as_ref()?.get(&k).cloned() }
+fn store<K: std::hash::Hash + Eq, T>(map: &Table<K, T>, k: K, v: Arc<T>) { map.write().unwrap().get_or_insert_with(HashMap::new).insert(k, v); }
+fn take<K: std::hash::Hash + Eq, T>(map: &Table<K, T>, k: K) -> Option<Arc<T>> { map.write().unwrap().as_mut()?.remove(&k) }
+
+/// Finds the loader's link for the next layer and steps it on for that layer.
+unsafe fn next_link(mut n: *const Node, kind: i32) -> Option<(Gipa, Option<Gipa>)> {
+    while !n.is_null() {
+        let info = n as *mut LayerInfo;
+        if (*n).sType == kind && (*info).function == 0 && !(*info).link.is_null() {
+            let link = (*info).link;
+            (*info).link = (*link).pNext;
+            return Some(((*link).gipa, (*link).second));
+        }
+        n = (*n).pNext;
+    }
+    None
+}
+/// Looks up `name` and gives it the function type of the variable it fills.
+macro_rules! load { ($get:expr, $h:expr, $name:literal) => { transmute::<Option<VoidFn>, _>($get($h, $name.as_ptr())) } }
+
+unsafe extern "system" fn create_instance(info: *const c_void, alloc: Ptr, out: *mut Ptr) -> VkResult {
+    let Some((gipa, _)) = next_link((*(info as *const Node)).pNext, LOADER_INSTANCE) else { return INITIALIZATION_FAILED };
+    let create: Option<CreateFn> = load!(gipa, null(), c"vkCreateInstance");
+    let Some(create) = create else { return INITIALIZATION_FAILED };
+    let r = create(info, alloc, out);
+    if r == 0 {
+        store(&INSTANCES, key(*out), Arc::new(Instance {
+            handle: *out as usize, gipa, destroy: load!(gipa, *out, c"vkDestroyInstance"), destroy_surface: load!(gipa, *out, c"vkDestroySurfaceKHR"),
+        }));
+    }
+    r
+}
+
+unsafe extern "system" fn destroy_instance(h: Ptr, alloc: Ptr) {
+    if h.is_null() { return; }
+    if let Some(d) = take(&INSTANCES, key(h)).and_then(|i| i.destroy) { d(h, alloc) }
+}
+
+unsafe fn create_surface(h: Ptr, info: *const SurfaceInfo, alloc: Ptr, out: *mut Handle, name: &CStr) -> VkResult {
+    let Some(i) = find(&INSTANCES, key(h)) else { return INITIALIZATION_FAILED };
+    let create: Option<CreateSurfaceFn> = transmute((i.gipa)(h, name.as_ptr()));
+    let Some(create) = create else { return INITIALIZATION_FAILED };
+    let r = create(h, info, alloc, out);
+    if r == 0 { store(&SURFACES, *out, Arc::new((*info).window)); }
+    r
+}
+unsafe extern "system" fn create_xlib_surface(h: Ptr, info: *const SurfaceInfo, alloc: Ptr, out: *mut Handle) -> VkResult {
+    create_surface(h, info, alloc, out, c"vkCreateXlibSurfaceKHR")
+}
+unsafe extern "system" fn create_xcb_surface(h: Ptr, info: *const SurfaceInfo, alloc: Ptr, out: *mut Handle) -> VkResult {
+    create_surface(h, info, alloc, out, c"vkCreateXcbSurfaceKHR")
+}
+
+unsafe extern "system" fn destroy_surface(h: Ptr, surface: Handle, alloc: Ptr) {
+    take(&SURFACES, surface);
+    if let Some(d) = find(&INSTANCES, key(h)).and_then(|i| i.destroy_surface) { d(h, surface, alloc) }
+}
+
+unsafe extern "system" fn create_device(gpu: Ptr, info: *const Node, alloc: Ptr, out: *mut Ptr) -> VkResult {
+    let Some((gipa, Some(gdpa))) = next_link((*info).pNext, LOADER_DEVICE) else { return INITIALIZATION_FAILED };
+    let Some(instance) = find(&INSTANCES, key(gpu)) else { return INITIALIZATION_FAILED };
+    let create: Option<CreateDeviceFn> = load!(gipa, instance.handle as Ptr, c"vkCreateDevice");
+    let Some(create) = create else { return INITIALIZATION_FAILED };
+    let r = create(gpu, info, alloc, out);
+    if r == 0 {
+        let d = *out;
+        store(&DEVICES, key(d), Arc::new(Device {
+            gdpa, destroy: load!(gdpa, d, c"vkDestroyDevice"),
+            create_swap: load!(gdpa, d, c"vkCreateSwapchainKHR"), destroy_swap: load!(gdpa, d, c"vkDestroySwapchainKHR"),
+            present: load!(gdpa, d, c"vkQueuePresentKHR"),
+        }));
+    }
+    r
+}
+
+unsafe extern "system" fn destroy_device(h: Ptr, alloc: Ptr) {
+    if h.is_null() { return; }
+    if let Some(d) = take(&DEVICES, key(h)).and_then(|d| d.destroy) { d(h, alloc) }
+}
+
+unsafe extern "system" fn create_swapchain(h: Ptr, info: *const SwapInfoHead, alloc: Ptr, out: *mut Handle) -> VkResult {
+    let Some(create) = find(&DEVICES, key(h)).and_then(|d| d.create_swap) else { return INITIALIZATION_FAILED };
+    let r = create(h, info, alloc, out);
+    if r != 0 { return r; }
+    // Not done when the surface is created: the X server may not have heard of
+    // the window yet, because Wine's request can still be waiting to be sent.
+    if let Some(window) = find(&SURFACES, (*info).surface).map(|w| *w) {
+        match Watch::new(window) {
+            Ok(w) => store(&SWAPCHAINS, *out, Arc::new(w)),
+            Err(e) => eprintln!("arcgis-present: cannot watch window {window:x}, frames may show late: {e}"),
+        }
+    }
+    r
+}
+
+unsafe extern "system" fn destroy_swapchain(h: Ptr, swap: Handle, alloc: Ptr) {
+    take(&SWAPCHAINS, swap);
+    if let Some(f) = find(&DEVICES, key(h)).and_then(|d| d.destroy_swap) { f(h, swap, alloc) }
+}
+
+unsafe extern "system" fn queue_present(queue: Ptr, info: *const PresentInfo) -> VkResult {
+    let Some(present) = find(&DEVICES, key(queue)).and_then(|d| d.present) else { return INITIALIZATION_FAILED };
+    let n = (*info).swapCount as usize;
+    let swaps = if n == 0 { &[] } else { std::slice::from_raw_parts((*info).swaps, n) };
+    let watches: Vec<_> = swaps.iter().map(|&s| find(&SWAPCHAINS, s)).collect();
+    for w in watches.iter().flatten() { w.clear(); }
+    let r = present(queue, info);
+    if r < 0 { return r; }
+    for (i, w) in watches.iter().enumerate() {
+        let Some(w) = w else { continue };
+        if !(*info).results.is_null() && *(*info).results.add(i) < 0 { continue; }
+        let start = Instant::now();
+        let drawn = LOG.is_none_or(|l| l.1).then(|| w.wait());
+        if let Some((t0, _)) = *LOG {
+            eprintln!("arcgis-present: {:.2} window {:x} drawn {drawn:?} waited {:.2}",
+                t0.elapsed().as_secs_f64() * 1e3, w.window, start.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    r
+}
+
+/// Our replacement for a Vulkan function, if we have one.
+unsafe fn hook(name: &CStr, device_only: bool) -> Option<VoidFn> {
+    let f: *const () = match name.to_bytes() {
+        b"vkGetDeviceProcAddr" => get_device_proc as *const (),
+        b"vkDestroyDevice" => destroy_device as *const (),
+        b"vkCreateSwapchainKHR" => create_swapchain as *const (),
+        b"vkDestroySwapchainKHR" => destroy_swapchain as *const (),
+        b"vkQueuePresentKHR" => queue_present as *const (),
+        _ if device_only => return None,
+        b"vkGetInstanceProcAddr" => get_instance_proc as *const (),
+        b"vkCreateInstance" => create_instance as *const (),
+        b"vkDestroyInstance" => destroy_instance as *const (),
+        b"vkCreateDevice" => create_device as *const (),
+        b"vkCreateXlibSurfaceKHR" => create_xlib_surface as *const (),
+        b"vkCreateXcbSurfaceKHR" => create_xcb_surface as *const (),
+        b"vkDestroySurfaceKHR" => destroy_surface as *const (),
+        _ => return None,
+    };
+    Some(transmute::<*const (), VoidFn>(f))
+}
+
+unsafe extern "system" fn get_instance_proc(h: Ptr, name: *const c_char) -> Option<VoidFn> {
+    let ours = hook(CStr::from_ptr(name), false);
+    if h.is_null() { return ours; }
+    // Only offer functions the next layer has, as it would.
+    let real = find(&INSTANCES, key(h)).and_then(|i| (i.gipa)(h, name))?;
+    Some(ours.unwrap_or(real))
+}
+
+unsafe extern "system" fn get_device_proc(h: Ptr, name: *const c_char) -> Option<VoidFn> {
+    if h.is_null() { return None; }
+    let real = (find(&DEVICES, key(h))?.gdpa)(h, name)?;
+    Some(hook(CStr::from_ptr(name), true).unwrap_or(real))
+}
+
+/// Entry point the Vulkan loader looks for.
+///
+/// # Safety
+/// `n` must point to a valid `VkNegotiateLayerInterface`.
+#[no_mangle]
+pub unsafe extern "system" fn vkNegotiateLoaderLayerInterfaceVersion(n: *mut Negotiate) -> VkResult {
+    (*n).version = (*n).version.min(2);
+    (*n).gipa = Some(get_instance_proc);
+    (*n).gdpa = Some(get_device_proc);
+    (*n).gpdpa = None;
+    0
+}

@@ -1,0 +1,137 @@
+# Stability study, 22 December 2026
+
+Four separate faults made ArcGIS Pro look unstable under Wine, and a fifth kept
+its maps under 60 fps.
+
+## Method
+
+Each run used a fresh copy of the environment on a hidden GNOME desktop, opened
+the same project, and sampled pixels about every 10 ms for black areas.
+
+- **Switch test:** 30 clicks between three view tabs.
+- **Stress test:** about 52 s of random tab switches, zooming, rapid resizing,
+  minimising and maximising. Runs were done in pairs, at the same time.
+- **Late-frame test** (`tools/lab/late.py`): change something small, ask for one
+  full redraw, and check that the newest picture is what is on screen.
+
+## 1. Sign-in window crash: fixed
+
+WebView2 exits with "GPU process isn't usable" because DXVK does not implement
+`CreateSwapChainForComposition`. Fix: use Wine's own `dxgi`, `d3d11`,
+`d3d10core` and `d3d9` for `msedgewebview2.exe` only (`arcgis-shell repair`).
+
+## 2. Interface turns black: fixed in normal use
+
+Switching to a map tab blacked out everything except the map.
+
+| Switch test | Black events | Total | Longest |
+|---|---|---|---|
+| Wine 11.21, no fix | 12 | 8.52 s | 1051 ms |
+| Wine 11.23, no fix | 11 | 4.98 s | 963 ms |
+| Wine 12.0-rc3, no fix | 15 | 4.55 s | 979 ms |
+| Repaint requests only, 11.21 | 20 | 2.88 s | 580 ms |
+| Repaint + permanent child, 11.21 | 0 | 0 | 0 |
+| Repaint + permanent child, 12.0-rc3 | 0 | 0 | 0 |
+| Final launcher (3.8.0, Intel) | 0 | 0 | 0 |
+
+Software drawing for the interface (`DisableHWAcceleration=1`) is **not** a fix:
+the map went black instead (9 events, 9.9 s).
+
+**Likely cause, from the Wine 11.21 and DXVK 3.2.1 source:** DXVK presents full
+WPF frames through Vulkan and partial ones through GDI. Wine shows the Vulkan
+frames in a separate client window, attached only while the main window has no
+visible children. When a map appears, `client_surface_update_offscreen()`
+detaches it. The window underneath was never painted, and nothing asks the
+program to repaint.
+
+**Fix:** `repaint/` keeps a 1x1 child in the main window so the client window is
+never attached, and requests a repaint when child windows change.
+
+**Remaining:** short flashes (each under about 0.6 s) under the stress test.
+
+## 3. Graphics device lost on NVIDIA: avoided
+
+| Stress test | Runs | Failed |
+|---|---|---|
+| NVIDIA | 7 | 6 (5 device lost, 1 crash at startup) |
+| Intel | 10 | 0 |
+
+- NVIDIA failures spanned ArcGIS Pro 3.7.2 and 3.8.0, DirectX 11 and 12, Wine
+  11.21 and 12.0-rc3, and DXVK with descriptor heaps on and off.
+- All five device losses came just after a swapchain was resized.
+- One matched a driver error: `Xid 109, CTX SWITCH TIMEOUT`.
+- Two further crashes, in `vkQueuePresentKHR`, happened on NVIDIA in earlier
+  switch tests that used alternative interface drawing settings.
+- The one NVIDIA run that survived had no helper. The startup crash also had
+  no helper, but the helper's effect on NVIDIA was not isolated.
+
+The root cause is not proven. The launcher uses Intel graphics by default.
+
+## 4. Screen shows the previous frame: fixed
+
+Pages could stay blank or out of date until something else forced a redraw. In
+the late-frame test, on Intel graphics:
+
+| | Full redraws that showed the previous frame |
+|---|---|
+| No layer | 23 of 24 |
+| No layer, `MESA_VK_WSI_PRESENT_MODE=immediate` | 23 of 24 |
+| With the layer | 0 of 24 |
+
+**Cause, from the Wine 11.21 source:** when a window has visible children, Wine
+presents into a hidden client window and copies it to the visible one.
+`win32u_vkQueuePresentKHR` makes that copy straight after the host's
+`vkQueuePresentKHR` returns, but the host presents asynchronously. The copy
+usually runs first and picks up the previous frame. A game draws again 16 ms
+later, so nobody notices. A program that draws once and then stops is left
+showing the old picture.
+
+**Fix:** `present/` is a Vulkan layer under Wine. It watches the hidden window
+with the X Damage extension, so that `vkQueuePresentKHR` returns once the X
+server has drawn the new frame there. A wait gives up after 100 ms so it cannot
+hang.
+
+The permanent child from section 2 sends every full frame down this path, so
+that fix alone made late frames more likely.
+
+**Side effect:** the layer shows every frame ArcGIS Pro draws, including black
+ones. When a map opened for the first time during very fast tab switching,
+ArcGIS Pro drew two black frames and then nothing until the map had loaded, 1.7
+to 2.6 s later. Reading the hidden window's pixels confirmed the frames were
+black. Without the layer, an older white frame stayed on screen instead.
+Opening a map normally did not do this.
+
+## 5. Maps under 60 fps: fixed
+
+Frame rate of the map while panning and zooming, Intel graphics, on a virtual
+165 Hz screen (`tools/lab/fps.py`):
+
+| | Average | Slowest 1% of frames |
+|---|---|---|
+| No fix (layout, frames counted only) | 57 to 58 fps | 20 ms |
+| Layer waiting for present completion | 44 to 48 fps | 23 to 32 ms |
+| Layer waiting for damage, immediate mode | 179 to 332 fps | 5 to 12 ms |
+
+**Cause, from the Xwayland 24.1 source:** a window that is not itself on screen
+has no refresh rate to follow, so Xwayland runs it from a fixed 17 ms timer
+(`TIMER_LEN_COPY` in `xwayland-present.c`). Synced frames wait for that timer,
+and so does the "present complete" event. That is why an earlier version of the
+layer, which used `VK_KHR_present_wait`, cost another 10 fps.
+
+**Fix:** the launcher asks DXVK and vkd3d-proton for immediate mode, and the
+layer waits for the drawing itself instead of the completion event. The desktop
+compositor still prevents tearing. No frames are drawn while the map is idle.
+
+What reaches the eye is still limited by the screen's refresh rate.
+
+## Ruled out
+
+- Geoprocessing: 16 of 16 `arcpy` starts worked, and tools ran normally.
+- Newer Wine alone: 11.23 and 12.0-rc3 still blacked out.
+- DXVK descriptor heaps: turning them off did not prevent device loss.
+
+## Not tested
+
+3D scenes, printing, editing sessions, long sessions, external monitors, other
+graphics cards, and native X11 or non-GNOME desktops. The frame rate and
+late-frame tests were done on Intel graphics only.
