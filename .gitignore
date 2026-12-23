@@ -5,6 +5,8 @@
 !/README.md
 !/LICENSE
 !/docs/
+!/install.sh
+!/.github/
 !/shell/
 !/repaint/
 !/present/

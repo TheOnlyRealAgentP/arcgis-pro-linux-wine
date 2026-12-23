@@ -1,0 +1,93 @@
+# Builds the launcher, runs the one-line installer on clean Linux systems, and
+# publishes a release when a version tag is pushed. Everything except ArcGIS Pro
+# itself is installed for real; Esri's installer needs an ArcGIS account.
+name: Build and test
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths: [install.sh, "shell/**", "present/**", "repaint/**", ".github/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: rust:1-bookworm # an older system, so the result runs on older ones too
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup target add x86_64-pc-windows-msvc
+      # The launcher contains the other two, so it comes last.
+      - run: cd repaint && cargo build --release --locked
+      - run: cd present && cargo build --release --locked
+      - run: cd shell && cargo test --release --locked && cargo build --release --locked
+      - name: Check that it runs on systems from 2022 on
+        run: |
+          mkdir dist && cp shell/target/release/arcgis-shell dist/
+          need=$(objdump -T shell/target/release/arcgis-shell present/target/release/libarcgis_present.so |
+            grep -v ' w ' | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          echo "needs $need"
+          [ "$(printf '%s\nGLIBC_2.35\n' "$need" | sort -V | tail -1)" = GLIBC_2.35 ]
+          cd dist && sha256sum arcgis-shell > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with: { name: dist, path: dist }
+
+  try:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: "ubuntu:22.04", prepare: "apt-get update && apt-get install -y sudo curl xvfb xauth mesa-vulkan-drivers bsdutils" }
+          - { system: "ubuntu:24.04", prepare: "apt-get update && apt-get install -y sudo curl xvfb xauth mesa-vulkan-drivers bsdutils" }
+          - { system: "debian:stable", prepare: "apt-get update && apt-get install -y sudo curl xvfb xauth mesa-vulkan-drivers bsdutils" }
+          - { system: "fedora:latest", prepare: "dnf install -y sudo curl /usr/bin/xvfb-run mesa-vulkan-drivers /usr/bin/script" }
+          - { system: "archlinux:latest", prepare: "pacman -Syu --noconfirm sudo curl xorg-server-xvfb xorg-xauth vulkan-swrast util-linux" }
+          - { system: "opensuse/tumbleweed:latest", prepare: "zypper --non-interactive install sudo curl xvfb-run Mesa-libGL1 libvulkan_lvp util-linux tar gzip" }
+    name: ${{ matrix.system }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.system }}
+    timeout-minutes: 40
+    steps:
+      - name: Make it look like a normal desktop with one user
+        run: |
+          ${{ matrix.prepare }}
+          useradd -m tester
+          mkdir -p /etc/sudoers.d && echo 'tester ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/tester
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: dist, path: dist }
+      - name: Run the one-line installer
+        run: |
+          mkdir -p /opt/try && cp -r install.sh dist /opt/try/ && chmod -R a+rX /opt/try
+          cat > /opt/try/go.sh <<'EOF'
+          set -e
+          export ARCGIS_SHELL_FROM=file:///opt/try/dist
+          # "script" gives the installer a terminal, and the empty line says yes.
+          echo | script -qefc 'cat /opt/try/install.sh | bash -s -- --no-arcgis' /dev/null
+          ~/.local/bin/arcgis-shell doctor | tee /tmp/doctor || true
+          [ "$(grep MISSING /tmp/doctor)" = "MISSING ArcGIS Pro" ]
+          echo "Running it again must skip everything that is done:"
+          start=$(date +%s)
+          ~/.local/bin/arcgis-shell setup --no-arcgis </dev/null
+          [ $(($(date +%s) - start)) -lt 60 ]
+          EOF
+          sudo -iu tester xvfb-run -a bash /opt/try/go.sh
+      - name: Show the setup's own log
+        if: failure()
+        run: tail -n 60 /home/tester/arcgis-native/setup/*.log || true
+
+  release:
+    needs: [build, try]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { name: dist, path: dist }
+      - run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "ArcGIS Pro on Linux $TAG" --generate-notes
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}

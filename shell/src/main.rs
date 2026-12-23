@@ -5,6 +5,7 @@ macro_rules! say { ($($t:tt)*) => {{ use std::io::Write; let _ = writeln!(std::i
 macro_rules! warn { ($($t:tt)*) => {{ use std::io::Write; let _ = writeln!(std::io::stderr(), $($t)*); }} }
 
 mod health;
+mod setup;
 use std::{
     env,
     fs::{self, File},
@@ -33,11 +34,13 @@ const PRESENT: &[u8] = include_bytes!("../../present/target/release/libarcgis_pr
 const PRESENT_NAME: &str = "VK_LAYER_ARCGIS_present_wait";
 
 const USAGE: &str = "usage: arcgis-shell <command>
+  setup [file]      set up everything and install ArcGIS Pro, in one go
   doctor            check that everything needed is present
   install <file>    run an ArcGIS Pro installer or patch (.exe, .msi, .msp)
   run [project]     start ArcGIS Pro, and open a project if given
   exec <exe> [...]  run another Windows program in the same environment
   repair            reapply the sign-in window fix
+  menu              add ArcGIS Pro to the applications menu again
   pin               give ArcGIS Pro its own copy of Wine, safe from updates
   snapshot          keep an instant copy of the installation
   rollback          go back to the newest snapshot
@@ -221,6 +224,22 @@ fn held(work: impl FnOnce() -> Result<ExitStatus, String>) -> Result<bool, Strin
     status.map(|s| s.success())
 }
 
+/// Gives the embedded browser Wine's own graphics DLLs; see BROWSER_KEY.
+fn repair() -> Result<bool, String> {
+    for dll in BROWSER_DLLS {
+        let ok = tool("wine")
+            .args(["reg", "add", BROWSER_KEY, "/v", dll, "/d", "builtin", "/f"])
+            .stdout(Stdio::null())
+            .status()
+            .map_err(|e| e.to_string())?
+            .success();
+        if !ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn doctor() -> bool {
     let c = prefix().join("drive_c");
     let shared = c.join("Program Files/dotnet/shared/Microsoft.WindowsDesktop.App");
@@ -240,7 +259,7 @@ fn doctor() -> bool {
         ("DXVK (interface graphics)", health::has_dll("d3d9.dll", "dxvk") && health::has_dll("dxgi.dll", "dxvk")),
         ("vkd3d-proton (map graphics)", health::has_dll("d3d12core.dll", "vkd3d-proton")),
         ("Screen to draw on", env::var_os("DISPLAY").is_some()),
-        ("5 GB of free disk space", health::free_gb(&root()).is_none_or(|gb| gb >= 5)),
+        ("At least 5 GB of free disk space", health::free_gb(&root()).is_none_or(|gb| gb >= 5)),
         ("Connection to ArcGIS Online", health::online()),
     ];
     for (name, ok) in &checks {
@@ -279,19 +298,9 @@ fn go() -> Result<bool, String> {
         Some("pin") => health::pin().map(|()| true),
         Some("snapshot") => health::snapshot("manual").map(|p| { say!("kept {}", p.display()); true }),
         Some("rollback") => health::rollback().map(|()| true),
-        Some("repair") => {
-            for dll in BROWSER_DLLS {
-                let ok = tool("wine")
-                    .args(["reg", "add", BROWSER_KEY, "/v", dll, "/d", "builtin", "/f"])
-                    .status()
-                    .map_err(|e| e.to_string())?
-                    .success();
-                if !ok {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
+        Some("setup") => setup::setup(rest),
+        Some("menu") => setup::menu().map(|()| true),
+        Some("repair") => repair(),
         Some("exec") if !rest.is_empty() => held(|| wine("exec", rest, None)),
         Some("stop") => {
             let _ = fs::write(root().join("stopped"), "");
