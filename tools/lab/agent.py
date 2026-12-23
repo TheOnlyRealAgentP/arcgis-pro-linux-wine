@@ -18,16 +18,19 @@ def kids(h):
     def f(c,l):
         q=W.RECT();u.GetWindowRect(c,C.byref(q));r.append(dict(h=c,c=cls(c),v=bool(u.IsWindowVisible(c)),r=[q.left,q.top,q.right,q.bottom]));return True
     u.EnumChildWindows(W.HWND(h),P(f),0);return r
-def typ(s):
+def key1(v,up=0): u.keybd_event(v,u.MapVirtualKeyW(v,0),2 if up else 0,0)   # real keyboards send scan codes too
+def scan(ch): return hex(u.VkKeyScanW(C.c_wchar(ch))&0xffff)
+US={'(':0x139,')':0x130}   # Wine answers with a keypad bracket key that keyboards don't have
+def typ(s,gap=.02):
     for ch in s:
-        v=u.VkKeyScanW(C.c_wchar(ch));sh=v>>8&1
-        if sh: u.keybd_event(16,0,0,0)
-        u.keybd_event(v&255,0,0,0);u.keybd_event(v&255,0,2,0)
-        if sh: u.keybd_event(16,0,2,0)
-        time.sleep(.02)
+        v=US.get(ch) or u.VkKeyScanW(C.c_wchar(ch));sh=v>>8&1
+        if sh: key1(16);time.sleep(.01)
+        key1(v&255);time.sleep(.01);key1(v&255,1)
+        if sh: time.sleep(.01);key1(16,1)
+        time.sleep(gap)
 def combo(*k):
-    for v in k: u.keybd_event(v,0,0,0);time.sleep(.02)
-    for v in k[::-1]: u.keybd_event(v,0,2,0)
+    for v in k: key1(v);time.sleep(.02)
+    for v in k[::-1]: key1(v,1)
 def drag(a,b,c,d,n=12):
     u.SetCursorPos(a,b);time.sleep(.15);u.mouse_event(2,0,0,0,0)
     for i in range(1,n+1): u.SetCursorPos(a+(c-a)*i//n,b+(d-b)*i//n);time.sleep(.03)
