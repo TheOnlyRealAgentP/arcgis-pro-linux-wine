@@ -37,6 +37,8 @@ extern "system" {
 extern "system" {
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> H;
     fn CloseHandle(h: H) -> i32;
+    fn CreateMutexW(security: *const c_void, own: i32, name: *const u16) -> H;
+    fn GetLastError() -> u32;
     fn QueryFullProcessImageNameW(p: H, flags: u32, buf: *mut u16, len: *mut u32) -> i32;
     fn GetTickCount() -> u32;
     fn Sleep(ms: u32);
@@ -119,6 +121,18 @@ unsafe fn is_arcgis(process: H) -> bool {
         .all(|(&a, &b)| a < 128 && (a as u8).to_ascii_lowercase() == b)
 }
 
+/// Takes charge of one ArcGIS Pro, unless another copy of this helper has it.
+/// The mutex disappears with its owner, so a dead helper can be replaced.
+unsafe fn claim(pid: u32) -> bool {
+    const ALREADY_EXISTS: u32 = 183;
+    let mut name = [0u16; 24];
+    for (to, from) in name.iter_mut().zip(b"arcgis-repaint-") { *to = *from as u16; }
+    for i in 0..8 { name[15 + i] = b"0123456789abcdef"[(pid >> (28 - 4 * i)) as usize & 15] as u16; }
+    let mutex = CreateMutexW(null(), 0, name.as_ptr());
+    if mutex != 0 && GetLastError() == ALREADY_EXISTS { CloseHandle(mutex); return false; }
+    true
+}
+
 /// Finds a running ArcGIS Pro by looking at the owners of visible windows.
 unsafe fn find() -> Option<(u32, H)> {
     let mut w = 0;
@@ -130,7 +144,7 @@ unsafe fn find() -> Option<(u32, H)> {
         GetWindowThreadProcessId(w, &mut pid);
         let p = OpenProcess(SYNCHRONIZE_AND_QUERY, 0, pid);
         if p == 0 { continue; }
-        if is_arcgis(p) { return Some((pid, p)); }
+        if is_arcgis(p) && claim(pid) { return Some((pid, p)); }
         CloseHandle(p);
     }
 }

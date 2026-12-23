@@ -1,4 +1,4 @@
-# Stability study, 22 December 2026
+# Stability study, 22 and 23 December 2026
 
 Four separate faults made ArcGIS Pro look unstable under Wine, and a fifth kept
 its maps under 60 fps.
@@ -124,6 +124,34 @@ compositor still prevents tearing. No frames are drawn while the map is idle.
 
 What reaches the eye is still limited by the screen's refresh rate.
 
+## 6. Trying to break it
+
+Each case was provoked on purpose in a separate copy of the installation.
+
+| What was done | Before | Now |
+|---|---|---|
+| Start with no internet | Sign-in error after more than 85 s | Same, plus a notice with the reason |
+| Start on Wi-Fi that is connected but dead | "Initializing" for about 5 minutes | Same, plus a notice with the reason |
+| Wine replaced by a system update | Installation converted, no way back | `pin` prevents it; otherwise a snapshot and a notice |
+| Update or installer goes wrong | No way back | Snapshot first, then `rollback` |
+| Repaint helper killed | Black flashes return | Restarted within about a second |
+| ArcGIS Pro killed | Window vanishes, nothing said | A notice says it closed |
+| Disk full at start | Error only visible in a terminal | Notice with the reason |
+| Disk full while running, layer logging a problem | The layer itself aborted the program (exit 134) | Keeps running |
+| Terminal closed after starting from it | Windows programs killed at once, unsaved work lost | Keep running |
+| Two starts in the same second | Both wrote to one log | Separate logs |
+| Two ArcGIS Pro windows | Only one was looked after | One helper each |
+| Linux path with spaces or accents | Passed on unchanged | Converted to a Windows path |
+| ArcGIS Pro closed | Wine's services kept running | Shut down once nothing uses them |
+| Window resized 600 times with the layer on | not tested | No growth in memory or open files |
+
+ArcGIS Pro checks a named-user license online while it starts. The launcher can
+only explain a failed check, not avoid it.
+
+ArcGIS Pro 3.8.1 (3.8.1.4371) was installed over 3.8.0 with Esri's patch. Making
+a geodatabase, points, projecting, buffering, rasters, and writing shapefile,
+GeoJSON, Excel and CSV all worked.
+
 ## Ruled out
 
 - Geoprocessing: 16 of 16 `arcpy` starts worked, and tools ran normally.
@@ -132,6 +160,6 @@ What reaches the eye is still limited by the screen's refresh rate.
 
 ## Not tested
 
-3D scenes, printing, editing sessions, long sessions, external monitors, other
-graphics cards, and native X11 or non-GNOME desktops. The frame rate and
-late-frame tests were done on Intel graphics only.
+3D scenes, layout exports, printing, editing sessions, long sessions, losing the
+network or filling the disk while working, external monitors, other graphics cards, and native X11 or non-GNOME desktops. The frame rate and
+late-frame tests were done on Intel graphics only, with ArcGIS Pro 3.8.0.

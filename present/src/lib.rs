@@ -88,6 +88,10 @@ static LOG: LazyLock<Option<(Instant, bool)>> = LazyLock::new(|| {
     std::env::var("ARCGIS_PRESENT_LOG").ok().map(|v| (Instant::now(), v != "nowait"))
 });
 
+/// Unlike `eprintln!`, does not abort the program if the log can't be written,
+/// such as when the disk is full.
+macro_rules! say { ($($t:tt)*) => {{ use std::io::Write; let _ = writeln!(std::io::stderr(), $($t)*); }} }
+
 #[repr(C)]
 struct PollFd { fd: RawFd, events: c_short, revents: c_short }
 extern "C" { fn poll(fds: *mut PollFd, n: c_ulong, timeout: c_int) -> c_int; }
@@ -217,7 +221,7 @@ unsafe extern "system" fn create_swapchain(h: Ptr, info: *const SwapInfoHead, al
     if let Some(window) = find(&SURFACES, (*info).surface).map(|w| *w) {
         match Watch::new(window) {
             Ok(w) => store(&SWAPCHAINS, *out, Arc::new(w)),
-            Err(e) => eprintln!("arcgis-present: cannot watch window {window:x}, frames may show late: {e}"),
+            Err(e) => say!("arcgis-present: cannot watch window {window:x}, frames may show late: {e}"),
         }
     }
     r
@@ -242,7 +246,7 @@ unsafe extern "system" fn queue_present(queue: Ptr, info: *const PresentInfo) ->
         let start = Instant::now();
         let drawn = LOG.is_none_or(|l| l.1).then(|| w.wait());
         if let Some((t0, _)) = *LOG {
-            eprintln!("arcgis-present: {:.2} window {:x} drawn {drawn:?} waited {:.2}",
+            say!("arcgis-present: {:.2} window {:x} drawn {drawn:?} waited {:.2}",
                 t0.elapsed().as_secs_f64() * 1e3, w.window, start.elapsed().as_secs_f64() * 1e3);
         }
     }
