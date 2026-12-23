@@ -16,6 +16,10 @@
 //! inside every window that has a Direct3D device, even when the program draws
 //! by other means, as WPF does for see-through popups. If that unused window
 //! covers a popup exactly, Xwayland shows only it. See `Surface::hide`.
+//!
+//! The same choice by Xwayland leaves dialogs stuck on their first picture:
+//! DXVK draws a whole window through Vulkan, but changed parts straight into
+//! the real window, which Xwayland then isn't showing. See `Surface::cover`.
 #![allow(non_snake_case)]
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_short, c_ulong, c_void, CStr};
@@ -26,9 +30,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::errors::ReplyError;
+use x11rb::errors::{ConnectionError, ReplyError};
 use x11rb::protocol::damage::{ConnectionExt as _, ReportLevel};
-use x11rb::protocol::xproto::{ConnectionExt as _, MapState};
+use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, MapState, StackMode, WindowClass};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
@@ -103,7 +107,10 @@ struct PollFd { fd: RawFd, events: c_short, revents: c_short }
 extern "C" { fn poll(fds: *mut PollFd, n: c_ulong, timeout: c_int) -> c_int; }
 
 /// The X11 window behind a Vulkan surface.
-struct Surface { window: u32, hidden: AtomicBool }
+struct Surface { window: u32, hidden: AtomicBool, cover: Mutex<Cover> }
+/// A window that is never visible, and the parent it was made in.
+#[derive(Clone, Copy, Default)]
+struct Cover { parent: u32, window: u32 }
 struct Swapchain { watch: Option<Watch>, surface: Arc<Surface> }
 
 /// Connection used to hide and show windows.
@@ -136,7 +143,7 @@ impl Surface {
             Ok(true)
         });
         // Also when that failed, so that `show` always makes sure it is mapped.
-        Surface { window, hidden: AtomicBool::new(true) }
+        Surface { window, hidden: AtomicBool::new(true), cover: Mutex::default() }
     }
     /// Shows the window, for when it gets its first frame.
     fn show(&self) {
@@ -145,6 +152,45 @@ impl Surface {
         }
     }
 }
+
+impl Surface {
+    /// Makes Xwayland show the real window instead of this Vulkan one inside
+    /// it. Xwayland only looks at the topmost child, and passes over the ones
+    /// that differ in size, so this keeps a tiny unmapped window on top. Wine
+    /// can move its window back to the top, so this is checked for each frame.
+    fn cover(&self) {
+        let mut cover = self.cover.lock().unwrap();
+        let old = *cover;
+        let new = std::cell::Cell::new(old);
+        switch(|x| {
+            // Asked together, because the parent is nearly always the same.
+            let (me, known) = (x.query_tree(self.window)?, x.query_tree(old.parent.max(1))?);
+            let (me, known) = (me.reply()?, known.reply());
+            if me.parent == me.root { return Ok(true); }
+            let same = me.parent == old.parent;
+            let children = if same { known?.children } else { x.query_tree(me.parent)?.reply()?.children };
+            if children.last() != Some(&self.window) { return Ok(true); }
+            if same && children.contains(&old.window) {
+                x.configure_window(old.window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?.check()?;
+                return Ok(true);
+            }
+            let id = x.generate_id().map_err(|_| ReplyError::ConnectionError(ConnectionError::UnknownError))?;
+            x.create_window(0, id, me.parent, -1, -1, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new())?.check()?;
+            new.set(Cover { parent: me.parent, window: id });
+            Ok(true)
+        });
+        *cover = new.get();
+        if old.window != 0 && old.window != cover.window { remove(old.window); }
+    }
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        let cover = self.cover.get_mut().unwrap().window;
+        if cover != 0 { remove(cover); }
+    }
+}
+/// It may be gone already, together with the window it was in.
+fn remove(window: u32) { switch(|x| { let _ = x.destroy_window(window)?.check(); Ok(true) }); }
 
 /// Reports when the X server draws into one window.
 struct Watch { x: Mutex<RustConnection>, window: u32, stalled: AtomicBool }
@@ -287,6 +333,7 @@ unsafe extern "system" fn queue_present(queue: Ptr, info: *const PresentInfo) ->
     let swaps = if n == 0 { &[] } else { std::slice::from_raw_parts((*info).swaps, n) };
     let chains: Vec<_> = swaps.iter().map(|&s| find(&SWAPCHAINS, s)).collect();
     for c in chains.iter().flatten() {
+        c.surface.cover();
         c.surface.show();
         if let Some(w) = &c.watch { w.clear(); }
     }

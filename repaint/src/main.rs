@@ -69,13 +69,17 @@ pub extern "C" fn __CxxFrameHandler3() -> i32 { 1 }
 const SHOW: u32 = 0x8002;
 const LOCATION: u32 = 0x800B;
 const SYNCHRONIZE_AND_QUERY: u32 = 0x0010_0000 | 0x1000;
-/// Repaint at once, then again while the new view settles (milliseconds).
-const RETRIES: [u32; 5] = [0, 30, 80, 180, 400];
+/// Repaint at once, then again while the new view settles (milliseconds). The
+/// last ones are for dialogs, whose first full picture can arrive late and
+/// cover the parts drawn after it.
+const RETRIES: [u32; 7] = [0, 30, 80, 180, 400, 900, 2000];
 const NAME: &[u8] = b"\\arcgispro.exe";
 
 /// Main windows (one per ArcGIS Pro window) that already hold our pixel.
 static PINS: [AtomicIsize; 8] = [const { AtomicIsize::new(0) }; 8];
-static ROOT: AtomicIsize = AtomicIsize::new(0);
+/// Windows that changed since the last series of repaints. A dialog comes
+/// together with other windows for its shadow, so one is not enough.
+static ROOTS: [AtomicIsize; 8] = [const { AtomicIsize::new(0) }; 8];
 static CHANGED: AtomicU32 = AtomicU32::new(0);
 
 #[panic_handler]
@@ -106,10 +110,15 @@ unsafe extern "system" fn on_event(_: H, event: u32, w: H, object: i32, _: i32, 
     // Only whole windows, and only show/hide/reorder/move events.
     if object != 0 || !(event <= 0x8004 || event == LOCATION) { return; }
     let root = GetAncestor(w, 2);
-    if root != 0 {
-        ROOT.store(root, Relaxed);
-        CHANGED.fetch_add(1, Relaxed);
+    if root == 0 { return; }
+    CHANGED.fetch_add(1, Relaxed);
+    if ROOTS.iter().any(|r| r.load(Relaxed) == root) { return; }
+    // Full only when many windows change at once; the oldest is done by then.
+    if ROOTS.iter().all(|r| r.load(Relaxed) != 0) {
+        for i in 1..ROOTS.len() { ROOTS[i - 1].store(ROOTS[i].load(Relaxed), Relaxed); }
+        ROOTS[ROOTS.len() - 1].store(0, Relaxed);
     }
+    if let Some(free) = ROOTS.iter().find(|r| r.load(Relaxed) == 0) { free.store(root, Relaxed); }
 }
 
 unsafe fn is_arcgis(process: H) -> bool {
@@ -164,12 +173,15 @@ unsafe fn watch(pid: u32, process: H) {
         let changed = CHANGED.load(Relaxed);
         if changed != seen { seen = changed; start = GetTickCount(); step = 0; }
         if step == 0 {
-            let root = ROOT.load(Relaxed);
-            if root != 0 { pin(root); }
+            for root in &ROOTS { if root.load(Relaxed) != 0 { pin(root.load(Relaxed)); } }
         }
         if RETRIES.get(step).is_some_and(|&at| GetTickCount().wrapping_sub(start) >= at) {
-            RedrawWindow(ROOT.load(Relaxed), null_mut(), 0, 1); // RDW_INVALIDATE
             step += 1;
+            for root in &ROOTS {
+                // Never 0, which would mean every window on the desktop.
+                if root.load(Relaxed) != 0 { RedrawWindow(root.load(Relaxed), null_mut(), 0, 1); } // RDW_INVALIDATE
+                if step == RETRIES.len() { root.store(0, Relaxed); }
+            }
         }
     }
     UnhookWinEvent(hook);

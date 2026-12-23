@@ -9,6 +9,8 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    thread::sleep,
+    time::{Duration, Instant},
 };
 
 type Res<T = ()> = Result<T, String>;
@@ -73,8 +75,8 @@ const FONTS: [(&str, &str, &[(&str, &str)]); 11] = [
     ("webdin32.exe", "64595b5abc1080fba8610c5c34fab5863408e806aafe84653ca8575bed17d75a",
         &[("Webdings.TTF", "Webdings")]),
 ];
-/// ArcGIS Pro is about 13 GB installed; unpacking needs about 8 GB more.
-const SPACE_GB: u64 = 30;
+/// Esri asks for 32 GB. It is about 13 GB installed, and unpacking needs 8 more.
+const SPACE_GB: u64 = 32;
 const STEPS: u8 = 7;
 
 fn work() -> PathBuf { root().join("setup") }
@@ -136,8 +138,23 @@ fn unpack(archive: &Path, to: &str) -> Res<PathBuf> {
 fn windows(args: &[&str]) -> Res {
     let log = File::options().create(true).append(true).open(work().join("setup.log")).map_err(|e| e.to_string())?;
     let err = log.try_clone().map_err(|e| e.to_string())?;
-    tool("wine").args(args).env("WINEDEBUG", "fixme-all").stdin(Stdio::null()).stdout(log).stderr(err).status()
-        .map(|_| ()).map_err(|e| format!("could not start Wine: {e}"))
+    limited(tool("wine").args(args).env("WINEDEBUG", "fixme-all").stdout(log).stderr(err), 20)
+}
+
+/// Runs a Wine program, but not forever, so a problem never looks like waiting.
+fn limited(c: &mut Command, minutes: u64) -> Res {
+    let mut child = c.stdin(Stdio::null()).spawn().map_err(|e| format!("could not start Wine: {e}"))?;
+    let start = Instant::now();
+    while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if start.elapsed() > Duration::from_secs(minutes * 60) {
+            let _ = tool("wineserver").arg("-k").status();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("a step did not finish within {minutes} minutes. Restart the computer and run the setup again.\nThe logs are in {}", work().display()));
+        }
+        sleep(Duration::from_millis(50));
+    }
+    Ok(())
 }
 
 fn set(key: &str, name: &str, value: &str) -> Res { windows(&["reg", "add", key, "/v", name, "/d", value, "/f"]) }
@@ -235,13 +252,16 @@ fn install_wine() -> Res {
 }
 
 fn create_environment() -> Res {
-    if !system().join("kernel32.dll").is_file() {
+    // A marker, because the files alone could be from an interrupted try.
+    let done = work().join("environment-ready");
+    if !done.is_file() {
         // Skip Wine's offers to install its own .NET and browser.
         let log = File::create(work().join("wineboot.log")).map_err(|e| e.to_string())?;
-        let _ = tool("wine").args(["wineboot", "-u"]).env("WINEDLLOVERRIDES", "winemenubuilder.exe=d;mscoree=d;mshtml=d")
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).status();
-        let _ = tool("wineserver").arg("-w").status();
+        limited(tool("wine").args(["wineboot", "-u"]).env("WINEDLLOVERRIDES", "winemenubuilder.exe=d;mscoree=d;mshtml=d")
+            .stdout(Stdio::null()).stderr(log), 5)?;
+        limited(tool("wineserver").arg("-w"), 5)?;
         if !system().join("kernel32.dll").is_file() { return Err(format!("Wine could not create the environment; see {}", work().join("wineboot.log").display())); }
+        fs::write(&done, "").map_err(|e| e.to_string())?;
     }
     windows(&["winecfg", "-v", "win11"])
 }
@@ -321,6 +341,8 @@ fn find_msi(dir: &Path) -> Option<PathBuf> {
 }
 
 fn install_arcgis(installer: &Path) -> Res {
+    let ready = work().join("arcgis-ready");
+    if ready.is_file() { return Ok(()); }
     let msi = if installer.extension().is_some_and(|e| e.eq_ignore_ascii_case("msi")) { installer.to_path_buf() } else {
         let done = work().join("arcgis").join("unpacked");
         let name = installer.to_string_lossy().into_owned();
@@ -335,8 +357,11 @@ fn install_arcgis(installer: &Path) -> Res {
     // Esri's documented command for a quiet install. The normal window works
     // too, but stays black for a minute while it adds up file sizes.
     let args = ["msiexec", "/i", path_str(&msi)?, "ALLUSERS=1", r"INSTALLDIR=C:\Program Files\ArcGIS\Pro", "ACCEPTEULA=YES", "/qb"];
-    held(|| wine("install", &args.map(String::from), msi.parent()))?;
-    if prefix().join(PRO).is_file() { return Ok(()); }
+    let mut code = None;
+    held(|| wine("install", &args.map(String::from), msi.parent()).inspect(|s| code = s.code()))?;
+    // Windows Installer's "done, but restart Windows" is 3010, of which Linux
+    // keeps the last byte. There is nothing to restart here.
+    if matches!(code, Some(0) | Some(194)) && prefix().join(PRO).is_file() { return fs::write(ready, "").map_err(|e| e.to_string()); }
     Err("Esri's installer did not finish. Run the setup again: it continues from here. The log named above has the details".into())
 }
 
@@ -345,6 +370,7 @@ fn install_arcgis(installer: &Path) -> Res {
 pub fn menu() -> Res {
     let data = env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
         .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".local/share"));
+    fs::create_dir_all(work()).map_err(|e| e.to_string())?;
     let icon = data.join("icons/hicolor/256x256/apps/arcgis-pro.png");
     if !icon.is_file() {
         let dir = work().join("icon");
@@ -359,8 +385,8 @@ pub fn menu() -> Res {
         }
         // Ours, and the folder around it only goes if nothing else is in it.
         let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir(work());
     }
+    let _ = fs::remove_dir(work());
     let me = env::current_exe().map_err(|e| e.to_string())?;
     let entry = format!("[Desktop Entry]\nType=Application\nName=ArcGIS Pro\nComment=Maps, 3D scenes and spatial analysis\nExec=\"{}\" run %f\nIcon=arcgis-pro\n\
         Categories=Education;Geography;\nMimeType=application/x-arcgis-pro-project;\nStartupWMClass=arcgispro.exe\n", me.display());
@@ -379,18 +405,20 @@ pub fn menu() -> Res {
 }
 
 pub fn setup(args: &[String]) -> Res<bool> {
-    fs::create_dir_all(work()).map_err(|e| format!("{}: {e}", work().display()))?;
-    if prefix().join(PRO).is_file() {
+    let unfinished = work().join("unfinished");
+    if prefix().join(PRO).is_file() && !unfinished.exists() {
         say!("ArcGIS Pro is already installed. Checking it and refreshing the menu entry.");
         menu()?;
         return Ok(crate::doctor());
     }
+    fs::create_dir_all(work()).map_err(|e| format!("{}: {e}", work().display()))?;
     let prepare = args.first().is_some_and(|a| a == "--no-arcgis");
     check()?;
     say!("This sets up ArcGIS Pro in {}.\nIt downloads about 650 MB from Microsoft and GitHub, then runs the\nEsri installer you downloaded. You need your own ArcGIS account and license.\n", root().display());
     let installer = if prepare { None } else { Some(find_installer(args.first())?) };
     if installer.is_some() { accept_agreement()?; }
     say!("\nThat was the last question. The rest takes 15 to 40 minutes and runs by itself.");
+    fs::write(&unfinished, "").map_err(|e| e.to_string())?;
     step(1, "Wine");
     install_wine()?;
     let lock = health::hold()?;

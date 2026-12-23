@@ -48,7 +48,7 @@ jobs:
     name: ${{ matrix.system }}
     runs-on: ubuntu-latest
     container: ${{ matrix.system }}
-    timeout-minutes: 40
+    timeout-minutes: 20
     steps:
       - name: Make it look like a normal desktop with one user
         run: |
@@ -73,7 +73,7 @@ jobs:
           ~/.local/bin/arcgis-shell setup --no-arcgis </dev/null
           [ $(($(date +%s) - start)) -lt 60 ]
           EOF
-          sudo -iu tester xvfb-run -a bash /opt/try/go.sh
+          sudo -iu tester xvfb-run -a -s "-screen 0 1280x1024x24" bash /opt/try/go.sh
       - name: Show the setup's own log
         if: failure()
         run: tail -n 60 /home/tester/arcgis-native/setup/*.log || true
