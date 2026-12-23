@@ -1,6 +1,6 @@
 # Stability study, 22 and 23 December 2026
 
-Four separate faults made ArcGIS Pro look unstable under Wine, and a fifth kept
+Five separate faults made ArcGIS Pro look unstable under Wine, and a sixth kept
 its maps under 60 fps.
 
 ## Method
@@ -124,7 +124,33 @@ compositor still prevents tearing. No frames are drawn while the map is idle.
 
 What reaches the eye is still limited by the screen's refresh rate.
 
-## 6. Trying to break it
+## 6. Black dropdowns: fixed
+
+The Command Search results, the zoom list below a layout and sometimes the
+splash screen were solid black. Earlier tests missed this because they looked at
+single windows. `tools/lab/screen.py` records the finished screen instead.
+
+| | Search results | Zoom list |
+|---|---|---|
+| Installed fixes from sections 2 to 5 | black | black |
+| Without the frame layer | black | not opened |
+| Without the repaint helper | black | not opened |
+| Without either | black | not opened |
+| New layer | readable | readable |
+
+**Cause:** Wine puts an empty window for Vulkan inside each popup. ArcGIS Pro
+draws these popups another way, so that window never gets a picture, but it
+covers the popup exactly and Xwayland then shows it alone. Details are in
+report 3 of [the Wine report](wine-report.md).
+
+**Fix:** the layer keeps such a window unmapped until its first frame. Marking
+it as redirected instead made Wine quit with a BadAccess error, because Wine
+does that itself.
+
+**Remaining:** message boxes have a black strip at the bottom and right. They
+are one title bar taller than their contents, with or without this fix.
+
+## 7. Trying to break it
 
 Each case was provoked on purpose in a separate copy of the installation.
 

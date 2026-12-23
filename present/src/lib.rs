@@ -11,6 +11,11 @@
 //! new frame there, so this layer waits for that. Waiting for the present to
 //! "complete" (VK_KHR_present_wait) also works, but Xwayland only reports that
 //! on a 17 ms timer for hidden windows, which limits programs to under 60 fps.
+//!
+//! It also keeps dropdowns from turning black. Wine makes a window for Vulkan
+//! inside every window that has a Direct3D device, even when the program draws
+//! by other means, as WPF does for see-through popups. If that unused window
+//! covers a popup exactly, Xwayland shows only it. See `Surface::hide`.
 #![allow(non_snake_case)]
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_short, c_ulong, c_void, CStr};
@@ -21,7 +26,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::protocol::damage::{ConnectionExt, ReportLevel};
+use x11rb::errors::ReplyError;
+use x11rb::protocol::damage::{ConnectionExt as _, ReportLevel};
+use x11rb::protocol::xproto::{ConnectionExt as _, MapState};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
@@ -78,9 +85,8 @@ struct Device {
 type Table<K, V> = RwLock<Option<HashMap<K, Arc<V>>>>;
 static INSTANCES: Table<usize, Instance> = RwLock::new(None);
 static DEVICES: Table<usize, Device> = RwLock::new(None);
-/// The X11 window of each surface.
-static SURFACES: Table<Handle, u32> = RwLock::new(None);
-static SWAPCHAINS: Table<Handle, Watch> = RwLock::new(None);
+static SURFACES: Table<Handle, Surface> = RwLock::new(None);
+static SWAPCHAINS: Table<Handle, Swapchain> = RwLock::new(None);
 
 /// ARCGIS_PRESENT_LOG=1 prints every frame; =nowait prints without waiting, to
 /// measure what the wait costs.
@@ -95,6 +101,50 @@ macro_rules! say { ($($t:tt)*) => {{ use std::io::Write; let _ = writeln!(std::i
 #[repr(C)]
 struct PollFd { fd: RawFd, events: c_short, revents: c_short }
 extern "C" { fn poll(fds: *mut PollFd, n: c_ulong, timeout: c_int) -> c_int; }
+
+/// The X11 window behind a Vulkan surface.
+struct Surface { window: u32, hidden: AtomicBool }
+struct Swapchain { watch: Option<Watch>, surface: Arc<Surface> }
+
+/// Connection used to hide and show windows.
+static SWITCH: Mutex<Option<RustConnection>> = Mutex::new(None);
+
+/// Runs `f` until it returns true. It gets a new connection if the old one is
+/// gone, and a few tries, because Wine may only just have asked for the window
+/// on its own connection.
+fn switch(f: impl Fn(&RustConnection) -> Result<bool, ReplyError>) -> bool {
+    let mut x = SWITCH.lock().unwrap();
+    for _ in 0..5 {
+        if x.is_none() { *x = x11rb::connect(None).ok().map(|c| c.0); }
+        match x.as_ref().map(&f) {
+            Some(Ok(true)) => return true,
+            Some(Err(ReplyError::ConnectionError(_))) | None => *x = None,
+            Some(_) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    false
+}
+
+impl Surface {
+    /// Keeps a window that has no picture yet from being shown: Xwayland skips
+    /// unmapped windows. Wine must stay able to redirect the window, so that
+    /// can't be used to hide it.
+    fn hide(window: u32) -> Surface {
+        switch(|x| {
+            if x.get_window_attributes(window)?.reply()?.map_state == MapState::UNMAPPED { return Ok(false); }
+            x.unmap_window(window)?.check()?;
+            Ok(true)
+        });
+        // Also when that failed, so that `show` always makes sure it is mapped.
+        Surface { window, hidden: AtomicBool::new(true) }
+    }
+    /// Shows the window, for when it gets its first frame.
+    fn show(&self) {
+        if self.hidden.swap(false, Relaxed) {
+            switch(|x| { x.map_window(self.window)?.check()?; Ok(true) });
+        }
+    }
+}
 
 /// Reports when the X server draws into one window.
 struct Watch { x: Mutex<RustConnection>, window: u32, stalled: AtomicBool }
@@ -175,7 +225,7 @@ unsafe fn create_surface(h: Ptr, info: *const SurfaceInfo, alloc: Ptr, out: *mut
     let create: Option<CreateSurfaceFn> = transmute((i.gipa)(h, name.as_ptr()));
     let Some(create) = create else { return INITIALIZATION_FAILED };
     let r = create(h, info, alloc, out);
-    if r == 0 { store(&SURFACES, *out, Arc::new((*info).window)); }
+    if r == 0 { store(&SURFACES, *out, Arc::new(Surface::hide((*info).window))); }
     r
 }
 unsafe extern "system" fn create_xlib_surface(h: Ptr, info: *const SurfaceInfo, alloc: Ptr, out: *mut Handle) -> VkResult {
@@ -218,11 +268,10 @@ unsafe extern "system" fn create_swapchain(h: Ptr, info: *const SwapInfoHead, al
     if r != 0 { return r; }
     // Not done when the surface is created: the X server may not have heard of
     // the window yet, because Wine's request can still be waiting to be sent.
-    if let Some(window) = find(&SURFACES, (*info).surface).map(|w| *w) {
-        match Watch::new(window) {
-            Ok(w) => store(&SWAPCHAINS, *out, Arc::new(w)),
-            Err(e) => say!("arcgis-present: cannot watch window {window:x}, frames may show late: {e}"),
-        }
+    if let Some(surface) = find(&SURFACES, (*info).surface) {
+        let watch = Watch::new(surface.window)
+            .map_err(|e| say!("arcgis-present: cannot watch window {:x}, frames may show late: {e}", surface.window)).ok();
+        store(&SWAPCHAINS, *out, Arc::new(Swapchain { watch, surface }));
     }
     r
 }
@@ -236,12 +285,15 @@ unsafe extern "system" fn queue_present(queue: Ptr, info: *const PresentInfo) ->
     let Some(present) = find(&DEVICES, key(queue)).and_then(|d| d.present) else { return INITIALIZATION_FAILED };
     let n = (*info).swapCount as usize;
     let swaps = if n == 0 { &[] } else { std::slice::from_raw_parts((*info).swaps, n) };
-    let watches: Vec<_> = swaps.iter().map(|&s| find(&SWAPCHAINS, s)).collect();
-    for w in watches.iter().flatten() { w.clear(); }
+    let chains: Vec<_> = swaps.iter().map(|&s| find(&SWAPCHAINS, s)).collect();
+    for c in chains.iter().flatten() {
+        c.surface.show();
+        if let Some(w) = &c.watch { w.clear(); }
+    }
     let r = present(queue, info);
     if r < 0 { return r; }
-    for (i, w) in watches.iter().enumerate() {
-        let Some(w) = w else { continue };
+    for (i, c) in chains.iter().enumerate() {
+        let Some(w) = c.as_ref().and_then(|c| c.watch.as_ref()) else { continue };
         if !(*info).results.is_null() && *(*info).results.add(i) < 0 { continue; }
         let start = Instant::now();
         let drawn = LOG.is_none_or(|l| l.1).then(|| w.wait());

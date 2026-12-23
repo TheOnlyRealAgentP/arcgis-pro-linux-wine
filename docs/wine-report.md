@@ -1,6 +1,6 @@
 # Draft reports for WineHQ Bugzilla
 
-Neither has been filed yet. They were written with the help of an AI assistant,
+None has been filed yet. They were written with the help of an AI assistant,
 so check Wine's current rules on that, and reproduce the problem yourself,
 before filing. The WebView2 sign-in crash looks like existing bug 58921.
 
@@ -91,3 +91,48 @@ WM_PAINT reaches the application, so it stays black until the next present.
 
 **Possible direction:** invalidate the window, or copy the client window's
 contents, when a client surface goes from onscreen to offscreen.
+
+---
+
+## Report 3: layered popups turn black under Xwayland
+
+**Summary:** winex11: unused Vulkan client window hides the contents of WPF
+layered popups under Xwayland
+
+**Component:** winex11.drv
+
+**Versions:** Wine Staging 11.21 with DXVK 3.2.1, Xwayland 24.1.14. Not tested
+with plain (non-Staging) Wine.
+
+**System:** Fedora 44 based, GNOME/Mutter 50, Intel RPL-P (Mesa).
+
+**Steps**
+1. Run a WPF program that uses d3d9 through DXVK and has popups with
+   `AllowsTransparency` (ArcGIS Pro: type in Command Search, or open the zoom
+   list below a layout).
+
+**Expected:** The list is readable.
+
+**Actual:** A solid black rectangle of the right size. The program's splash
+screen can turn black the same way. Ribbon menus are not affected.
+
+**Analysis**
+- WPF creates a Direct3D device for the popup but draws it with
+  `UpdateLayeredWindow`. DXVK creates a Vulkan surface that is never presented
+  to, so `create_client_window()` adds a mapped 24-bit child that covers the
+  32-bit whole window exactly.
+- `XGetImage` on the whole window returns the correct list, while a recording
+  of the screen shows black. The child contains only black.
+- Because the depths differ, the child has a pixmap of its own.
+  `xwl_window_update_surface_window()` in Xwayland's `xwayland-window.c` then
+  picks the child as the window to show: it has the same size, is mapped, has
+  no alpha and is not manually redirected.
+- Menus that keep their size probably escape because this choice is only made
+  again when the window changes, such as when a list grows.
+
+**Supporting evidence:** a Vulkan layer that unmaps the client window when the
+surface is created, and maps it before the first `vkQueuePresentKHR`, fixes all
+of these cases (`Surface::hide` in `present/src/lib.rs`).
+
+**Possible direction:** map the client window at the first present instead of
+when it is created.

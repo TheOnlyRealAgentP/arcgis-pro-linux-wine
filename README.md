@@ -9,6 +9,7 @@ under Wine:
 |---|---|
 | Window or map shows out-of-date or blank content | [`present/`](present): Vulkan layer that waits for each frame to arrive |
 | Maps stuck under 60 fps on any screen | The same layer plus unsynced frame delivery: 57 fps became 179 to 332 fps |
+| Search results and dropdown lists are solid black | The same layer keeps unused windows hidden |
 | Ribbon and panels turn black when a map opens | [`repaint/`](repaint): small helper that keeps Wine from blanking the window |
 | Sign-in window crashes ("GPU process isn't usable") | `arcgis-shell repair` |
 | Crashes with "device lost" on NVIDIA laptops | The launcher draws on Intel graphics by default |
