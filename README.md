@@ -89,6 +89,7 @@ on the same laptop, without and with the fixes.
 |---|---|
 | Search results and drop-down lists are black | [`present/`](present) keeps unused windows hidden |
 | Ribbon and panels turn black | [`repaint/`](repaint) keeps Wine from blanking the window |
+| Dialogs such as Options open half drawn and seem to ignore clicks | `present/` keeps the real window on screen, and `repaint/` completes it |
 | The screen shows the previous picture until something else changes | `present/` waits for each frame to arrive |
 | Maps stay under 60 frames per second on any screen | Frames are handed over at once: 57 became 179 to 332 |
 | The sign-in window crashes | The browser inside ArcGIS Pro gets its own graphics settings |
@@ -147,7 +148,8 @@ ArcGIS Pro 3.8.0 and 3.8.1, on one laptop with Intel graphics and an NVIDIA RTX
 vkd3d-proton 3.2.
 
 Every change is also tried on clean systems, up to the point where Esri's
-installer would start: @SYSTEMS@. ArcGIS Pro itself has not been run on those.
+installer would start: Ubuntu 22.04 and 24.04, Debian, Fedora, Arch Linux and
+openSUSE Tumbleweed. ArcGIS Pro itself has not been run on those.
 If you try one, please open an issue and say how it went.
 
 ## Uninstall

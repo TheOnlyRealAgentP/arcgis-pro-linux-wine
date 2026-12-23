@@ -47,6 +47,10 @@ program to repaint.
 **Fix:** `repaint/` keeps a 1x1 child in the main window so the client window is
 never attached, and requests a repaint when child windows change.
 
+Recordings of the finished screen, with 8 switches between a map and a layout:
+17 of 332 pictures had a mostly black interface without the fixes, and 0 of 138
+with them.
+
 **Remaining:** short flashes (each under about 0.6 s) under the stress test.
 
 ## 3. Graphics device lost on NVIDIA: avoided
@@ -150,7 +154,37 @@ does that itself.
 **Remaining:** message boxes have a black strip at the bottom and right. They
 are one title bar taller than their contents, with or without this fix.
 
-## 7. Trying to break it
+## 7. Half-drawn dialogs: fixed
+
+The Options window opened without its title, close button and Cancel button, and
+clicking a page seemed to do nothing. The clicks did work: the window's own
+contents were right, but the screen kept showing an earlier picture.
+
+| | Complete after | Screen follows clicks |
+|---|---|---|
+| Without the frame layer | never | no |
+| Layer as in section 6 | never | no |
+| Layer keeps Xwayland on the real window | at the next click | yes |
+| Same, and repaints every changed window | 0.16 s | yes |
+
+**Causes**
+
+1. DXVK draws a new window through Vulkan, but later changes straight into the
+   real window. The Vulkan window inside it is exactly as large, so Xwayland
+   keeps showing that one. See report 4 of [the Wine report](wine-report.md).
+2. The first full picture probably arrives after the first small changes and
+   covers them. The repaint helper is there to repair that, but only did so for
+   the last window that changed. A dialog comes with separate windows for its
+   shadow, so the dialog itself was skipped.
+
+**Fix:** the layer keeps a one-pixel window, never visible, above the Vulkan one.
+Xwayland only looks at the topmost window inside, sees a different size, and
+shows the real window. The helper now repaints all windows that changed.
+
+The scale list, zoom list, ribbon menus, right-click menus, project page and
+"Save changes?" box were also checked on recordings and can be read.
+
+## 8. Trying to break it
 
 Each case was provoked on purpose in a separate copy of the installation.
 
@@ -176,7 +210,9 @@ only explain a failed check, not avoid it.
 
 ArcGIS Pro 3.8.1 (3.8.1.4371) was installed over 3.8.0 with Esri's patch. Making
 a geodatabase, points, projecting, buffering, rasters, and writing shapefile,
-GeoJSON, Excel and CSV all worked.
+GeoJSON, GeoPackage, Excel and CSV all worked. So did saving, reopening a project
+after a forced close, a second ArcGIS Pro window, a global 3D scene with terrain
+and imagery, and exporting a layout to PDF, PNG, JPEG, SVG, TIFF, EPS and EMF.
 
 ## Ruled out
 
@@ -186,6 +222,12 @@ GeoJSON, Excel and CSV all worked.
 
 ## Not tested
 
-3D scenes, layout exports, printing, editing sessions, long sessions, losing the
-network or filling the disk while working, external monitors, other graphics cards, and native X11 or non-GNOME desktops. The frame rate and
-late-frame tests were done on Intel graphics only, with ArcGIS Pro 3.8.0.
+Local 3D scenes, printing, editing sessions, long sessions, losing the network or
+filling the disk while working, external monitors, other graphics cards, and
+native X11 or non-GNOME desktops. Frame rates were measured on Intel graphics
+only, with ArcGIS Pro 3.8.0 and before the changes in sections 6 and 7.
+
+The one-command setup is tried on clean systems up to the point where Esri's
+installer would start. The last steps were only tested separately: Esri's quiet
+install on this laptop, with slightly different options, and the menu entry on an
+existing installation.

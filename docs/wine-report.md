@@ -136,3 +136,41 @@ of these cases (`Surface::hide` in `present/src/lib.rs`).
 
 **Possible direction:** map the client window at the first present instead of
 when it is created.
+
+---
+
+## Report 4: windows stay on their first Vulkan frame under Xwayland
+
+**Summary:** winex11: GDI drawing after a Vulkan present is not shown under
+Xwayland when the client window covers the whole window
+
+**Component:** winex11.drv
+
+**Versions and system:** as in report 3.
+
+**Steps**
+1. Run a WPF program that uses d3d9 through DXVK and open a dialog without child
+   windows (ArcGIS Pro: Project > Options).
+2. Click something in it that changes only part of the window.
+
+**Expected:** The change is visible.
+
+**Actual:** The screen keeps showing the first picture. The program did react:
+`XGetImage` on the whole window returns the new contents.
+
+**Analysis**
+- DXVK presents the full window with `vkQueuePresentKHR`. When only part of it
+  changes, it uses `StretchBlt` to the window instead
+  (`D3D9SwapChainEx::PresentImageGDI`).
+- The Vulkan frame is in the client window, and the GDI drawing in the whole
+  window. Both are 24-bit and the same size here.
+- After the Vulkan present, the client window has a pixmap of its own.
+  `xwl_window_update_surface_window()` picks it as the window to show, so later
+  drawing into the whole window never reaches the screen.
+
+**Supporting evidence:** that function only looks at the topmost child and stops
+if its size differs. A Vulkan layer that keeps an unmapped 1x1 InputOnly window
+above the client window fixes this (`Surface::cover` in `present/src/lib.rs`).
+
+**Possible direction:** Wine could do the same, or keep the client window
+redirected while the program also draws with GDI.
