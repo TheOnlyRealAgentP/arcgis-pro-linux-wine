@@ -87,5 +87,5 @@ def check(ag,label,settle=1.0,limit=400,keep=False,quiet=3.0):
         for i,(w,n,g) in enumerate(W0):
             if F[w] is not None and g[2]*g[3]>40000: Image.fromarray(F[w][:,:,::-1]).save(f'{OUT}/k-{label}-{i}.png')
     rows.append((label,total));print(f'{label:26} {"STALE" if total else "ok":6}','; '.join(note) or f'{len(W0)} windows',flush=True);return total
-def main_window(ag): return next((w for w in ag.tops() if w['r'][2]-w['r'][0]>900 and w['c'].startswith('HwndWrapper')),None)
+def main_window(ag): return next((w for w in ag.tops() if w['r'][2]-w['r'][0]>900 and w['c'].startswith('HwndWrapper') and w['t'] and 'Hidden' not in w['t'] and 'Shadow' not in w['t']),None)
 def summary(): print(f'{sum(1 for r in rows if r[1])} of {len(rows)} checks stale, {sum(r[1] for r in rows)} px')

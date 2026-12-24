@@ -92,6 +92,8 @@ on the same laptop, without and with the fixes.
 | Dialogs such as Options open half drawn and seem to ignore clicks | `present/` keeps the real window on screen, and `repaint/` completes it |
 | The screen shows the previous picture until something else changes | `present/` waits for each frame to arrive |
 | Maps stay under 60 frames per second on any screen | Frames are handed over at once: 57 became 179 to 332 |
+| Unplugging a monitor can close ArcGIS Pro without warning | `present/` ignores questions about monitors that are gone |
+| Un-maximizing on GNOME 50 can shrink the window to a speck | `repaint/` gives it a normal size again |
 | The sign-in window crashes | The browser inside ArcGIS Pro gets its own graphics settings |
 | Crashes with "device lost" on NVIDIA laptops | Intel graphics are used when present |
 | A system update to Wine breaks things | ArcGIS Pro has its own copy of Wine |

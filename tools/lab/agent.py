@@ -52,6 +52,7 @@ def redraw(all=1):
 def show(h,n): u.ShowWindow(W.HWND(h),n)
 def pos(h,x,y,w,hh): u.SetWindowPos(W.HWND(h),0,x,y,w,hh,0x14)
 def fore(h): u.SetForegroundWindow(W.HWND(h))
+def answer(h): return ping(h,20000)   # ms until the window answers, -1 if it doesn't within 20 s
 sys.stdout.reconfigure(encoding='utf-8');sys.stdin.reconfigure(encoding='utf-8')
 print('"ready"',flush=True)
 for line in sys.stdin:

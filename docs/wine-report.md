@@ -174,3 +174,44 @@ above the client window fixes this (`Surface::cover` in `present/src/lib.rs`).
 
 **Possible direction:** Wine could do the same, or keep the client window
 redirected while the program also draws with GDI.
+
+---
+
+## Report 5: unplugging a monitor can end any program under Xwayland
+
+**Summary:** winex11: Uncaught BadRRCrtc/BadRROutput when a monitor disappears
+between XRRGetScreenResources and XRRGetCrtcInfo
+
+**Component:** winex11.drv
+
+**Versions and system:** as in report 3. GNOME Shell 50.6, Xwayland 24.1.14.
+
+**Steps**
+1. Run a program that calls `EnumDisplaySettingsW(..., ENUM_CURRENT_SETTINGS, ...)`
+   in a loop, such as `tools/lab/ask-screens.py`.
+2. Plug a monitor in and out repeatedly. Virtual ones do:
+   `RecordVirtual` in Mutter's screen cast interface.
+
+**Expected:** Programs keep running.
+
+**Actual:** A Wine process exits with status 1. It was `explorer.exe` in this
+test, and once ArcGIS Pro itself:
+
+    X Error of failed request:  BadRRCrtc (invalid Crtc parameter)
+      Major opcode of failed request:  140 (RANDR)
+      Minor opcode of failed request:  20 (RRGetCrtcInfo)
+
+**Analysis**
+- `xrandr.c` calls `pXRRGetOutputInfo` and `pXRRGetCrtcInfo` with IDs from an
+  earlier request, without `X11DRV_expect_error`.
+- Xwayland removes a monitor's output and CRTC when it is unplugged, so the IDs
+  can be gone by then.
+- `error_handler` in `x11drv_main.c` passes the error to Xlib's default handler,
+  which exits.
+
+**Supporting evidence:** ignoring errors from RANDR requests kept `explorer.exe`
+alive through 45 of them in about 150 unplugs.
+
+**Possible direction:** ignore RANDR errors on `gdi_display` in `ignore_error`, as
+is done there for windows and drawables that have gone. The callers already
+handle a missing result.

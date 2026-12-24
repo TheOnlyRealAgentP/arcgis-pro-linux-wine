@@ -5,6 +5,9 @@
 //! never-painted window below it, without asking the application to repaint.
 //! This helper keeps that overlay from being used, and requests a repaint
 //! whenever a child window changes.
+//!
+//! It also gives the main window a normal size again when the desktop shrinks
+//! it to almost nothing. See `unshrink`.
 #![no_std]
 #![no_main]
 use core::{ffi::c_void, panic::PanicInfo, ptr::{null, null_mut}};
@@ -15,8 +18,18 @@ type EventProc = unsafe extern "system" fn(H, u32, H, i32, i32, u32, u32);
 #[repr(C)]
 struct Msg { hwnd: H, message: u32, wparam: usize, lparam: isize, time: u32, x: i32, y: i32, private: u32 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+#[repr(C)]
+struct MonitorInfo { size: u32, monitor: Rect, work: Rect, flags: u32 }
+
 #[link(name = "user32", kind = "raw-dylib")]
 extern "system" {
+    fn GetWindowRect(w: H, r: *mut Rect) -> i32;
+    fn SetWindowPos(w: H, after: H, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32;
+    fn MonitorFromWindow(w: H, flags: u32) -> H;
+    fn GetMonitorInfoW(monitor: H, info: *mut MonitorInfo) -> i32;
     fn SetWinEventHook(min: u32, max: u32, module: H, f: EventProc, pid: u32, tid: u32, flags: u32) -> H;
     fn UnhookWinEvent(hook: H) -> i32;
     fn FindWindowExW(parent: H, after: H, class: *const u16, title: *const u16) -> H;
@@ -85,14 +98,33 @@ static CHANGED: AtomicU32 = AtomicU32::new(0);
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! { unsafe { ExitProcess(101) } }
 
+/// A main window of ArcGIS Pro: it stands alone and can be maximized.
+unsafe fn is_main(root: H) -> bool {
+    const MAXIMIZE_BOX: i32 = 0x0001_0000;
+    IsWindowVisible(root) != 0 && GetWindow(root, 4) == 0 && GetWindowLongW(root, -16) & MAXIMIZE_BOX != 0
+}
+
+/// GNOME 50 forgets the size that X11 windows had before they were maximized
+/// or snapped to a side, and restores them to a pixel or so. ArcGIS Pro then
+/// ends up as a 100x64 speck. This makes it three quarters of the screen.
+unsafe fn unshrink(root: H) {
+    const MINIMIZED_OR_MAXIMIZED: i32 = 0x2100_0000;
+    if !is_main(root) || GetWindowLongW(root, -16) & MINIMIZED_OR_MAXIMIZED != 0 { return; }
+    let mut r = Rect::default();
+    if GetWindowRect(root, &mut r) == 0 || r.right - r.left > 320 || r.bottom - r.top > 240 { return; }
+    let mut m = MonitorInfo { size: 40, monitor: r, work: r, flags: 0 };
+    if GetMonitorInfoW(MonitorFromWindow(root, 2), &mut m) == 0 { return; }
+    let (w, h) = (m.work.right - m.work.left, m.work.bottom - m.work.top);
+    // Not activated, order unchanged, and without waiting for ArcGIS Pro.
+    SetWindowPos(root, 0, m.work.left + w / 8, m.work.top + h / 8, w * 3 / 4, h * 3 / 4, 0x4014);
+}
+
 /// Keeps a 1x1 child in a main window. Wine only uses the Vulkan overlay on
 /// windows without visible children, so this keeps the overlay from being
 /// attached and later torn away.
 unsafe fn pin(root: H) {
     const STATIC: [u16; 7] = [b'S' as u16, b't' as u16, b'a' as u16, b't' as u16, b'i' as u16, b'c' as u16, 0];
-    const MAXIMIZE_BOX: i32 = 0x0001_0000;
-    if IsWindowVisible(root) == 0 || GetWindow(root, 4) != 0
-        || GetWindowLongW(root, -16) & MAXIMIZE_BOX == 0 { return; }
+    if !is_main(root) { return; }
     let mut free = None;
     for slot in &PINS {
         let child = slot.load(Relaxed);
@@ -180,6 +212,8 @@ unsafe fn watch(pid: u32, process: H) {
             for root in &ROOTS {
                 // Never 0, which would mean every window on the desktop.
                 if root.load(Relaxed) != 0 { RedrawWindow(root.load(Relaxed), null_mut(), 0, 1); } // RDW_INVALIDATE
+                // Not at once: the desktop may still be busy resizing it.
+                if step > 2 && root.load(Relaxed) != 0 { unshrink(root.load(Relaxed)); }
                 if step == RETRIES.len() { root.store(0, Relaxed); }
             }
         }

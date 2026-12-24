@@ -184,7 +184,46 @@ shows the real window. The helper now repaints all windows that changed.
 The scale list, zoom list, ribbon menus, right-click menus, project page and
 "Save changes?" box were also checked on recordings and can be read.
 
-## 8. Trying to break it
+## 8. Unplugging a monitor ends ArcGIS Pro: fixed
+
+ArcGIS Pro quit once when the monitor it was on was unplugged, with exit status 1
+and this in the log:
+
+    X Error of failed request:  BadRRCrtc (invalid Crtc parameter)
+      Minor opcode of failed request:  20 (RRGetCrtcInfo)
+
+Wine lists the monitors and then asks the X server about each one
+(`dlls/winex11.drv/xrandr.c`). Under Xwayland a monitor's entry disappears when
+it is unplugged. If that happens between the two steps, the X server answers with
+an error. Wine doesn't expect one there, so Xlib's default handler ends the
+program.
+
+The race is rare in ArcGIS Pro itself: 21 more tries didn't repeat it. With small
+Windows programs that keep asking about the monitors (`tools/lab/ask-screens.py`)
+during about 150 unplugs in 40 seconds:
+
+| | X errors | Result |
+|---|---|---|
+| Without the fix | 1, fatal | Wine's `explorer.exe` ended |
+| With the fix | 45, ignored | The same `explorer.exe` kept running |
+
+The Vulkan layer now drops X errors about monitors and passes all others on. The
+call then returns nothing, which Wine checks for. `tools/lab/monitor-error.py`
+causes the same error on purpose. ArcGIS Pro survived 46 more unplugs with the
+fix, but the race didn't occur in those.
+
+## 9. ArcGIS Pro shrinks to a speck: worked around
+
+In GNOME 50.6, restoring a maximized ArcGIS Pro with Super+Down made it 100x64
+pixels. Notepad and a plain X11 window also shrank after being snapped to a side
+and restored, so this comes from the desktop, not from Wine or ArcGIS Pro. The
+repaint helper now makes a main window that small three quarters of the screen
+again (`unshrink`).
+
+Snapping, maximizing, restoring and dragging the window out were then all tried
+on a first and a second screen with `tools/lab/snap.py`. All worked.
+
+## 10. Trying to break it
 
 Each case was provoked on purpose in a separate copy of the installation.
 
@@ -204,6 +243,10 @@ Each case was provoked on purpose in a separate copy of the installation.
 | Linux path with spaces or accents | Passed on unchanged | Converted to a Windows path |
 | ArcGIS Pro closed | Wine's services kept running | Shut down once nothing uses them |
 | Window resized 600 times with the layer on | not tested | No growth in memory or open files |
+| Second screen unplugged with ArcGIS Pro on it, 6 rounds, 1920x1080 and 2560x1440 | Could quit, see section 8 | Back on the first screen, drawn, reacts to clicks |
+| Catalog pane pulled out to a second screen, then unplugged | not tested | Pane comes back to the first screen |
+| Wi-Fi drops out while working, for about 25 seconds | not tested | Slowest answer 36 ms, saving takes under a second, no error windows |
+| Network cable out while working, for about 25 seconds | not tested | Slowest answer 10 ms, the same otherwise |
 
 ArcGIS Pro checks a named-user license online while it starts. The launcher can
 only explain a failed check, not avoid it.
@@ -214,6 +257,31 @@ GeoJSON, GeoPackage, Excel and CSV all worked. So did saving, reopening a projec
 after a forced close, a second ArcGIS Pro window, a global 3D scene with terrain
 and imagery, and exporting a layout to PDF, PNG, JPEG, SVG, TIFF, EPS and EMF.
 
+### One hour without a break
+
+`tools/lab/soak.py` switched views, panned, zoomed, opened Options, minimized and
+saved for 60 minutes: 1,994 actions. It ran before the changes in sections 8 and 9.
+
+| | First 10 minutes | Last 10 minutes |
+|---|---|---|
+| Memory of ArcGIS Pro | 4,153 MB | 4,219 MB |
+| Open files | 2,018 | 2,028 |
+| Threads | 149 | 150 |
+| Average reply time | 0.9 ms | 1.1 ms |
+| 99th percentile frame time | 3.9 ms | 4.0 ms |
+
+None of the six checks found out-of-date picture content.
+
+### About the tests
+
+The first pan measurements dragged with `mouse_event` inside Wine, which ArcGIS
+Pro's map ignores. They now use a real pointer through the desktop
+(`tools/lab/mouse.py`). On a hidden desktop, with all of sections 1 to 7 fixed, the
+map then ran at 793 fps while panning and 920 fps while zooming.
+
+Mutter without GNOME Shell sometimes stops showing a restored ArcGIS Pro window.
+The full GNOME Shell doesn't, so window tests run there (`tools/lab/shell.sh`).
+
 ## Ruled out
 
 - Geoprocessing: 16 of 16 `arcpy` starts worked, and tools ran normally.
@@ -222,10 +290,11 @@ and imagery, and exporting a layout to PDF, PNG, JPEG, SVG, TIFF, EPS and EMF.
 
 ## Not tested
 
-Local 3D scenes, printing, editing sessions, long sessions, losing the network or
-filling the disk while working, external monitors, other graphics cards, and
-native X11 or non-GNOME desktops. Frame rates were measured on Intel graphics
-only, with ArcGIS Pro 3.8.0 and before the changes in sections 6 and 7.
+Local 3D scenes, printing, editing sessions, sessions longer than an hour, longer
+network losses, filling the disk while working, screens with different scaling,
+other graphics cards, and native X11 or non-GNOME desktops. The second screens
+were virtual ones in a hidden GNOME desktop, not real monitors. Frame rates were
+measured on Intel graphics only.
 
 The one-command setup is tried on clean systems up to the point where Esri's
 installer would start. The last steps were only tested separately: Esri's quiet

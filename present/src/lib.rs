@@ -20,6 +20,11 @@
 //! The same choice by Xwayland leaves dialogs stuck on their first picture:
 //! DXVK draws a whole window through Vulkan, but changed parts straight into
 //! the real window, which Xwayland then isn't showing. See `Surface::cover`.
+//!
+//! Last, it keeps programs alive when a monitor is unplugged. Wine lists the
+//! monitors and then asks about each one. If one disappears in between, the X
+//! server answers with an error, and Wine lets that end the program. See
+//! `survive_unplugging`.
 #![allow(non_snake_case)]
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_short, c_ulong, c_void, CStr};
@@ -27,9 +32,9 @@ use std::mem::transmute;
 use std::os::fd::{AsRawFd, RawFd};
 use std::ptr::null;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::errors::{ConnectionError, ReplyError};
 use x11rb::protocol::damage::{ConnectionExt as _, ReportLevel};
 use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, MapState, StackMode, WindowClass};
@@ -105,6 +110,48 @@ macro_rules! say { ($($t:tt)*) => {{ use std::io::Write; let _ = writeln!(std::i
 #[repr(C)]
 struct PollFd { fd: RawFd, events: c_short, revents: c_short }
 extern "C" { fn poll(fds: *mut PollFd, n: c_ulong, timeout: c_int) -> c_int; }
+
+/// Xlib's XErrorEvent.
+#[repr(C)]
+struct XError { kind: c_int, display: Ptr, resource: c_ulong, serial: c_ulong, code: u8, request: u8, minor: u8 }
+type XErrorHandler = unsafe extern "C" fn(Ptr, *mut XError) -> c_int;
+extern "C" {
+    fn dlopen(name: *const c_char, flags: c_int) -> Ptr;
+    fn dlsym(library: Ptr, name: *const c_char) -> Ptr;
+}
+const RTLD_LAZY: c_int = 1;
+const RTLD_NOLOAD: c_int = 4;
+/// The RANDR extension's request number, and the handler that was there before ours.
+static ERRORS: OnceLock<(u8, Option<XErrorHandler>)> = OnceLock::new();
+
+/// Drops errors about monitors. The call that caused one then returns nothing,
+/// which Wine checks for. All other errors go where they went before.
+unsafe extern "C" fn x_error(display: Ptr, e: *mut XError) -> c_int {
+    let Some((randr, before)) = ERRORS.get() else { return 0 };
+    if (*e).request == *randr {
+        say!("arcgis-present: ignored X error {} for monitor request {}, a monitor was just removed", (*e).code, (*e).minor);
+        return 0;
+    }
+    before.map_or(0, |f| f(display, e))
+}
+/// Puts `x_error` in place, once, if this program uses Xlib. Wine sets its own
+/// handler when it loads Xlib, so that is always the earlier one.
+fn survive_unplugging() {
+    if ERRORS.get().is_some() { return; }
+    let randr = || {
+        let (x, _) = x11rb::connect(None).ok()?;
+        Some(x.extension_information("RANDR").ok()??.major_opcode)
+    };
+    unsafe {
+        let xlib = dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY | RTLD_NOLOAD);
+        if xlib.is_null() { return; }
+        type SetHandler = unsafe extern "C" fn(Option<XErrorHandler>) -> Option<XErrorHandler>;
+        let Some(set) = transmute::<Ptr, Option<SetHandler>>(dlsym(xlib, c"XSetErrorHandler".as_ptr())) else { return };
+        let Some(randr) = randr() else { return };
+        // Stored before the handler can run: put it in place, then learn what was there.
+        ERRORS.get_or_init(|| (randr, set(Some(x_error))));
+    }
+}
 
 /// The X11 window behind a Vulkan surface.
 struct Surface { window: u32, hidden: AtomicBool, cover: Mutex<Cover> }
@@ -254,6 +301,7 @@ unsafe extern "system" fn create_instance(info: *const c_void, alloc: Ptr, out: 
     let Some(create) = create else { return INITIALIZATION_FAILED };
     let r = create(info, alloc, out);
     if r == 0 {
+        survive_unplugging();
         store(&INSTANCES, key(*out), Arc::new(Instance {
             handle: *out as usize, gipa, destroy: load!(gipa, *out, c"vkDestroyInstance"), destroy_surface: load!(gipa, *out, c"vkDestroySurfaceKHR"),
         }));
@@ -271,7 +319,10 @@ unsafe fn create_surface(h: Ptr, info: *const SurfaceInfo, alloc: Ptr, out: *mut
     let create: Option<CreateSurfaceFn> = transmute((i.gipa)(h, name.as_ptr()));
     let Some(create) = create else { return INITIALIZATION_FAILED };
     let r = create(h, info, alloc, out);
-    if r == 0 { store(&SURFACES, *out, Arc::new(Surface::hide((*info).window))); }
+    if r == 0 {
+        survive_unplugging();
+        store(&SURFACES, *out, Arc::new(Surface::hide((*info).window)));
+    }
     r
 }
 unsafe extern "system" fn create_xlib_surface(h: Ptr, info: *const SurfaceInfo, alloc: Ptr, out: *mut Handle) -> VkResult {
